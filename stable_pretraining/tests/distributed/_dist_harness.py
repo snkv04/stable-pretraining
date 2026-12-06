@@ -661,11 +661,17 @@ def w_clip_crossgpu_matches_global(rank, world_size):
 
 
 def w_poly_view_crossgpu_matches_global(rank, world_size):
-    """Mean of per-rank DDP poly-view losses == single-process loss on the global batch.
+    """Per-rank DDP poly-view losses and gradients match the global-batch reference.
 
     Same argument as :func:`w_ntxent_crossgpu_matches_global`, with ``M = 3``
     views per sample. The single-process path is checked against the paper's
     algorithms and equations by the unit tests, so it serves as the reference.
+
+    Checks the loss and the gradients. The loss alone would also match if the
+    gathered negatives were detached; the gradients only match if they flow
+    back through ``all_gather`` to the rank that produced them. Its backward
+    sums every rank's contribution onto the source, so this rank's gradient is
+    ``world_size`` times the gradient of the mean loss w.r.t. its slice.
     """
     from unittest.mock import patch
 
@@ -677,20 +683,34 @@ def w_poly_view_crossgpu_matches_global(rank, world_size):
     torch.manual_seed(0)  # identical GLOBAL batch on every rank
     m, k, d = 3, 4, 16
     views_global = [torch.randn(k * world_size, d) for _ in range(m)]
-    views = [v[rank * k : (rank + 1) * k] for v in views_global]
+    rows = slice(rank * k, (rank + 1) * k)
 
     for loss_fn in (
         PVCLoss(temperature=0.5, aggregation="geometric"),
         PVCLoss(temperature=0.5, aggregation="arithmetic"),
         SufficientStatisticsLoss(temperature=0.5),
     ):
+        name = type(loss_fn).__name__
+        # Fresh leaves per loss, so gradients do not accumulate across losses.
+        views = [v[rows].clone().requires_grad_() for v in views_global]
+        global_leaves = [v.clone().requires_grad_() for v in views_global]
+
         local = loss_fn(views)
         avg = all_reduce(local.detach().clone()) / world_size
+        # all_gather's backward is a collective, so every rank must reach it.
+        local.backward()
+
         # Inside a process group the loss would gather again; the reference
         # must see only the global batch it is given.
         with (
             patch(f"{target}.all_gather", lambda x: [x]),
             patch(f"{target}.get_rank", lambda: 0),
         ):
-            ref = loss_fn(views_global)
-        assert torch.allclose(avg, ref, atol=1e-5), (type(loss_fn).__name__, avg, ref)
+            ref = loss_fn(global_leaves)
+        ref.backward()
+
+        assert torch.allclose(avg, ref, atol=1e-5), (name, avg, ref)
+        for i, (v, g) in enumerate(zip(views, global_leaves)):
+            got = v.grad / world_size
+            expected = g.grad[rows]
+            assert torch.allclose(got, expected, atol=1e-6), (name, i, got, expected)
