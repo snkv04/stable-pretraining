@@ -182,6 +182,12 @@ def _eq22_suff_stats_loop(views, tau):
     return -total / (k * m)
 
 
+def _assert_finite_grads(views):
+    for idx, v in enumerate(views):
+        assert v.grad is not None, f"view {idx} received no gradient"
+        assert torch.isfinite(v.grad).all(), f"view {idx} has a non-finite gradient"
+
+
 @pytest.mark.parametrize("temperature", [0.1, 0.5, 1.0])
 @pytest.mark.parametrize("loss_fn", LOSS_FNS)
 def test_two_views_equal_ntxent(loss_fn, temperature):
@@ -200,27 +206,34 @@ def test_view_order_invariant(loss_fn):
     torch.testing.assert_close(loss([views[p] for p in perm]), loss(views))
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("loss_fn", LOSS_FNS)
-def test_collapse_known_value(loss_fn):
+def test_collapse_known_value(loss_fn, dtype):
     # With every embedding identical all scores tie, so each likelihood is one
     # positive over 1 + M(K - 1) equal terms and every loss equals
     # c(B, M) = log(B - M + 1) = log(1 + M(K - 1)): log(17) for M = 4, K = 5.
+    # The gradient is ~0 at collapse, so only its finiteness is checked.
     m, k = 4, 5
-    v = torch.randn(
-        1, D, generator=torch.Generator().manual_seed(0), dtype=torch.float64
-    )
-    views = [v.expand(k, D) for _ in range(m)]
-    expected = torch.tensor(math.log(1 + m * (k - 1)), dtype=torch.float64)
-    torch.testing.assert_close(loss_fn(0.5)(views), expected)
+    v = torch.randn(1, D, generator=torch.Generator().manual_seed(0), dtype=dtype)
+    views = [v.expand(k, D).clone().requires_grad_() for _ in range(m)]
+    expected = torch.tensor(math.log(1 + m * (k - 1)), dtype=dtype)
+    loss = loss_fn(0.5)(views)
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    _assert_finite_grads(views)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("loss_fn", LOSS_FNS)
-def test_perfect_separation_near_zero(loss_fn):
+def test_perfect_separation_near_zero(loss_fn, dtype):
     # Every view of sample i is the basis vector e_i, so positives score 1 / tau
     # and negatives 0. The loss is log(1 + M(K - 1) e^{-1/tau}), ~1e-42 here.
     m = 4
-    views = [torch.eye(K, D, dtype=torch.float64) for _ in range(m)]
-    assert loss_fn(0.01)(views) < 1e-6
+    views = [torch.eye(K, D, dtype=dtype).requires_grad_() for _ in range(m)]
+    loss = loss_fn(0.01)(views)
+    assert loss < 1e-6
+    loss.backward()
+    _assert_finite_grads(views)
 
 
 @pytest.mark.parametrize("loss_fn", LOSS_FNS)
