@@ -10,39 +10,28 @@ References:
 
 Example::
 
+    import torch
     from stable_pretraining.methods import PolyView
 
     model = PolyView(encoder_name="vit_small_patch16_224", loss="geometric")
-    views = [torch.randn(64, 3, 224, 224) for _ in range(4)]
-    out = model(*views)
-    out.loss.backward()
+    batch = {
+        "views": [
+            {"image": torch.randn(64, 3, 224, 224), "label": torch.zeros(64)}
+            for _ in range(4)
+        ]
+    }
+    out = model(batch, stage="fit")
+    out["loss"].backward()
 """
 
-from dataclasses import dataclass
-from typing import Literal, Optional, Sequence, Union
+from typing import Any, Literal, Sequence, Union
 
 import torch
 import torch.nn as nn
-from transformers.utils import ModelOutput
 
+from stable_pretraining.forward import poly_view
 from stable_pretraining.losses import PVCLoss, SufficientStatisticsLoss
 from stable_pretraining.methods.simclr import SimCLR
-
-
-@dataclass
-class PolyViewOutput(ModelOutput):
-    """Output from Poly-View forward pass.
-
-    Attributes:
-        loss: Poly-view contrastive loss (0 in eval mode).
-        embedding: Backbone features, ``[B, D]`` in eval mode and ``[M * B, D]``
-            (view-major) in train mode.
-        projection: Projector outputs ``[M * B, P]`` (``None`` in eval mode).
-    """
-
-    loss: torch.Tensor = None
-    embedding: torch.Tensor = None
-    projection: Optional[torch.Tensor] = None
 
 
 class PolyView(SimCLR):
@@ -50,6 +39,13 @@ class PolyView(SimCLR):
 
     Reuses SimCLR's backbone and projector and swaps NT-Xent for a poly-view
     loss. With two views every loss reduces to SimCLR's NT-Xent.
+
+    All views are encoded in one backbone call, so BatchNorm normalizes over
+    all ``M * B`` views together, as in SimCLR's `reference implementation
+    <https://github.com/google-research/simclr/blob/master/tf2/model.py>`_.
+    :class:`SimCLR` encodes each view separately, so with two views the two
+    classes give the same results only for backbones and projectors without
+    BatchNorm.
 
     Args:
         encoder_name: timm model name or a pre-instantiated ``nn.Module``
@@ -85,28 +81,19 @@ class PolyView(SimCLR):
         else:
             self.poly_view_loss = PVCLoss(temperature=temperature, aggregation=loss)
 
-    def forward(self, *views: torch.Tensor) -> PolyViewOutput:
-        """Encode M views and compute the poly-view contrastive loss.
+    def forward(self, batch: dict[str, Any], stage: str) -> dict[str, torch.Tensor]:
+        """Run :func:`stable_pretraining.forward.poly_view` on this module.
 
         Args:
-            *views: ``M`` augmented views, each ``[B, C, H, W]``. A single view
-                returns only the backbone embedding (eval mode).
+            batch: ``M >= 2`` views (``{"views": [...]}`` or a dict of named
+                views, each ``{"image": [B, C, H, W], "label": [B]}``) for
+                training, or a single ``{"image", "label"}`` dict for evaluation.
+            stage: Training stage (``"fit"``, ``"validate"``, ``"test"`` or
+                ``"predict"``).
 
         Returns:
-            PolyViewOutput: Loss, embeddings and projections.
+            dict: ``"embedding"`` (``[M * B, D]``, view-major, or ``[B, D]`` for
+            a single view), ``"label"`` if present, and ``"loss"`` in training
+            mode.
         """
-        if len(views) == 1:
-            embedding = self.backbone(views[0])
-            return PolyViewOutput(
-                loss=torch.zeros((), device=embedding.device, dtype=embedding.dtype),
-                embedding=embedding,
-                projection=None,
-            )
-
-        hs = [self.backbone(v) for v in views]
-        zs = [self.projector(h) for h in hs]
-        return PolyViewOutput(
-            loss=self.poly_view_loss(zs),
-            embedding=torch.cat(hs, dim=0),
-            projection=torch.cat(zs, dim=0),
-        )
+        return poly_view(self, batch, stage)

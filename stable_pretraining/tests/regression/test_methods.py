@@ -245,11 +245,12 @@ METHOD_BUILDERS = {
 }
 
 # Reference loss values captured on 2026-04-09 with seed=42 (poly_view on
-# 2026-10-18). If any method's loss changes, the forward/loss logic has drifted.
+# 2026-12-06, after it switched to one backbone call over all views). If any
+# method's loss changes, the forward/loss logic has drifted.
 # Re-capture with: python stable_pretraining/tests/regression/_capture_refs.py
 REFERENCE_LOSSES = {
     "simclr": ("fit/loss_epoch", 1.645321011543274),
-    "poly_view": ("fit/loss_epoch", 2.2329773902893066),
+    "poly_view": ("fit/loss_epoch", 2.236614942550659),
     "byol": ("fit/loss_epoch", 1.822302222251892),
     "vicreg": ("fit/loss_epoch", 18.119741439819336),
     "barlow_twins": ("fit/loss_epoch", 1.7105509042739868),

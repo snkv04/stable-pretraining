@@ -34,7 +34,6 @@ import dataclasses
 import json
 import sys
 import time
-import types
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -202,37 +201,6 @@ def build_data(cfg: Config) -> spt.data.DataModule:
 # --- model ----------------------------------------------------------------
 
 
-def poly_view_forward(self, batch, stage):
-    """Training: M views from StackedMultiView. Validation: one center crop.
-
-    ``spt.forward.poly_view`` encodes each view in its own backbone call, as
-    ``spt.forward.simclr`` does, so BatchNorm normalizes each view separately.
-    Here all views go through one call, so BatchNorm normalizes over all of them.
-    We concatenate because per-view calls shrink the BatchNorm batch to
-    ``K = V / M`` as ``M`` grows, but both papers normalize over the full batch:
-    Poly-View with synced BatchNorm (:cite:`shidani2024polyview`, Appendix F.1),
-    SimCLR with Global BN (Chen et al., 2020, Section 2.2).
-    """
-    if "image" in batch:
-        return {
-            "embedding": self.backbone(batch["image"]),
-            "label": batch["label"].long(),
-        }
-
-    views = batch["views"]
-    # One backbone/projector call over all K * M views, so BatchNorm statistics
-    # cover the same V views in every arm rather than K images per view.
-    h = self.backbone(torch.cat([v["image"] for v in views]))
-    z = self.projector(h)
-    loss = self.poly_view_loss(list(z.chunk(len(views))))
-    self.log(f"{stage}/loss", loss, on_step=True, on_epoch=True, sync_dist=True)
-    return {
-        "loss": loss,
-        "embedding": h.detach(),
-        "label": torch.cat([v["label"] for v in views]).long(),
-    }
-
-
 def optim_config(cfg: Config) -> dict:
     warmup_fraction = cfg.warmup_epochs / cfg.epochs
 
@@ -264,7 +232,6 @@ def build_module(cfg: Config) -> PolyView:
         temperature=cfg.temperature,
         loss=cfg.loss,
     )
-    module.forward = types.MethodType(poly_view_forward, module)
     module.optim = optim_config(cfg)
     return module
 

@@ -535,6 +535,11 @@ class TestPolyViewForward:
         ],
     )
     def test_two_views_match_simclr(self, loss):
+        # No BatchNorm here: poly_view encodes all views in one backbone call
+        # (as SimCLR's reference implementation does,
+        # https://github.com/google-research/simclr/blob/master/tf2/model.py),
+        # while simclr encodes each view separately, so with BatchNorm the
+        # two would normalize differently and not match.
         torch.manual_seed(0)
         module = Mock()
         module.backbone = nn.Sequential(nn.Flatten(), nn.Linear(3 * 4 * 4, 16))
@@ -555,6 +560,53 @@ class TestPolyViewForward:
 
         torch.testing.assert_close(poly["loss"], simclr["loss"])
         torch.testing.assert_close(poly["embedding"], simclr["embedding"])
+
+    # --- Encoding: one backbone call over all views ---
+
+    def test_single_backbone_call(self):
+        module = _poly_view_mock_module()
+        backbone = module.backbone
+        module.backbone = Mock(side_effect=backbone)
+
+        forward_module.poly_view(module, _encoded_views(4, 3), "train")
+
+        module.backbone.assert_called_once()
+        assert module.backbone.call_args.args[0].shape[0] == 4 * 3
+
+    def test_batchnorm_normalizes_over_all_views(self):
+        # The paper (Algorithm 1) encodes all views in one net() call, so
+        # BatchNorm statistics span every view. Per-view calls would give
+        # each view's B samples their own statistics.
+        torch.manual_seed(0)
+        module = Mock()
+        module.backbone = nn.Sequential(
+            nn.Flatten(), nn.Linear(3 * 4 * 4, 16), nn.BatchNorm1d(16)
+        )
+        module.projector = nn.Linear(16, 8)
+        module.poly_view_loss = spt.losses.PVCLoss(temperature=0.5)
+        module.training = True
+        module.log = Mock()
+        batch = {
+            "views": [
+                {"image": torch.randn(5, 3, 4, 4) + v, "label": torch.arange(5)}
+                for v in range(3)
+            ]
+        }
+
+        result = forward_module.poly_view(module, batch, "train")
+
+        joint = module.backbone(torch.cat([v["image"] for v in batch["views"]]))
+        per_view = torch.cat([module.backbone(v["image"]) for v in batch["views"]])
+        torch.testing.assert_close(result["embedding"], joint)
+        assert not torch.allclose(result["embedding"], per_view)
+
+    def test_mismatched_view_shapes_raise(self):
+        module = _poly_view_mock_module()
+        batch = _encoded_views(3, 2)
+        batch["views"][1]["image"] = torch.zeros(2, 3, 8, 8)
+
+        with pytest.raises(ValueError, match="same shape"):
+            forward_module.poly_view(module, batch, "train")
 
     # --- Output: what callbacks receive ---
 

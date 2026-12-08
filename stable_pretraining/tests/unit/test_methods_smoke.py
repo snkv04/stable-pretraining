@@ -13,6 +13,7 @@ regressions in the method classes (shape mismatches, missing kwargs,
 broken loss imports, etc.).
 """
 
+from types import SimpleNamespace
 from typing import Tuple
 
 import pytest
@@ -160,14 +161,34 @@ def test_msn_forward_backward():
     _assert_loss_and_backward(model, output)
 
 
+def _poly_view_batch(views) -> dict:
+    """``PolyView`` takes ``forward(batch, stage)``; wrap tensors as a views batch."""
+    label = torch.zeros(B, dtype=torch.long)
+    return {"views": [{"image": v, "label": label} for v in views]}
+
+
 @pytest.mark.parametrize("loss", ["geometric", "arithmetic", "sufficient_statistics"])
 def test_poly_view_forward_backward(loss: str):
     model = M.PolyView(encoder_name=TINY_VIT, projector_dims=(256, 256, 64), loss=loss)
     model.train()
     v1, v2 = _two_views()
-    output = model(v1, v2, v1.flip(-1))
-    assert output.embedding.shape[0] == 3 * B
-    _assert_loss_and_backward(model, output)
+    output = model(_poly_view_batch([v1, v2, v1.flip(-1)]), stage="fit")
+    assert output["embedding"].shape[0] == 3 * B
+    assert output["label"].shape[0] == 3 * B
+    _assert_loss_and_backward(model, SimpleNamespace(loss=output["loss"]))
+
+
+def test_poly_view_eval_mode_no_loss():
+    model = M.PolyView(encoder_name=TINY_VIT, projector_dims=(256, 256, 64))
+    model.eval()
+    v, _ = _two_views()
+    with torch.no_grad():
+        output = model(
+            {"image": v, "label": torch.zeros(B, dtype=torch.long)}, stage="validate"
+        )
+    assert "loss" not in output
+    assert output["embedding"].shape == (B, model.embed_dim)
+    assert output["label"].shape == (B,)
 
 
 def test_pmsn_forward_backward():
@@ -291,7 +312,6 @@ def test_mim_refiner_forward_backward():
     "method_name,kwargs",
     [
         ("SimCLR", {"projector_dims": (256, 256, 64)}),
-        ("PolyView", {"projector_dims": (256, 256, 64)}),
         ("BYOL", {"projector_dims": (256, 64), "predictor_dims": (256, 64)}),
         ("VICReg", {"projector_dims": (256, 256, 256)}),
     ],

@@ -97,7 +97,8 @@ Poly-View
 
 Each training batch needs ``M >= 2`` views per sample, e.g. from
 ``MultiViewTransform`` with ``M`` transforms, or ``StackedMultiView`` with
-``n_views=M`` on GPU.
+``n_views=M`` on GPU. All views are encoded in one backbone call, so they must
+have the same shape, and BatchNorm normalizes over all ``M * B`` views together.
 
 **Example Config:**
 
