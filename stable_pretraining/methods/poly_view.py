@@ -29,16 +29,19 @@ from typing import Any, Literal, Sequence, Union
 import torch
 import torch.nn as nn
 
+from stable_pretraining import Module
+from stable_pretraining.backbone import from_timm
 from stable_pretraining.forward import poly_view
 from stable_pretraining.losses import PVCLoss, SufficientStatisticsLoss
-from stable_pretraining.methods.simclr import SimCLR
+from stable_pretraining.methods.simclr import _build_projector
 
 
-class PolyView(SimCLR):
+class PolyView(Module):
     """Poly-View contrastive learning with M views per sample.
 
-    Reuses SimCLR's backbone and projector and swaps NT-Xent for a poly-view
-    loss. With two views every loss reduces to SimCLR's NT-Xent.
+    Generalizes SimCLR from 2 to ``M`` views. It builds the same backbone and
+    projector as :class:`SimCLR` and uses a poly-view loss in place of
+    NT-Xent. With two views every loss reduces to SimCLR's NT-Xent.
 
     All views are encoded in one backbone call, so BatchNorm normalizes over
     all ``M * B`` views together, as in SimCLR's `reference implementation
@@ -68,14 +71,26 @@ class PolyView(SimCLR):
         low_resolution: bool = False,
         pretrained: bool = False,
     ):
-        super().__init__(
-            encoder_name=encoder_name,
-            projector_dims=projector_dims,
-            temperature=temperature,
-            low_resolution=low_resolution,
-            pretrained=pretrained,
-        )
-        del self.simclr_loss
+        super().__init__()
+
+        # Same setup as SimCLR.__init__. PolyView subclasses Module, not SimCLR,
+        # because its forward(batch, stage) can't stand in for
+        # SimCLR.forward(view1, view2).
+        if isinstance(encoder_name, str):
+            self.backbone = from_timm(
+                encoder_name,
+                num_classes=0,
+                low_resolution=low_resolution,
+                pretrained=pretrained,
+            )
+        else:
+            self.backbone = encoder_name
+
+        # Detect the embedding dimension with a tiny dummy input.
+        with torch.no_grad():
+            self.embed_dim = self.backbone(torch.zeros(1, 3, 224, 224)).shape[-1]
+
+        self.projector = _build_projector(self.embed_dim, list(projector_dims))
         if loss == "sufficient_statistics":
             self.poly_view_loss = SufficientStatisticsLoss(temperature=temperature)
         else:
