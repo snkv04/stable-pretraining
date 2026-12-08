@@ -191,6 +191,23 @@ def test_poly_view_eval_mode_no_loss():
     assert output["label"].shape == (B,)
 
 
+def test_poly_view_accepts_backbone_module():
+    # A pre-built nn.Module is used as the backbone as is, not rebuilt by timm.
+    backbone = torch.nn.Sequential(
+        torch.nn.Conv2d(C, 8, 3, padding=1),
+        torch.nn.AdaptiveAvgPool2d(1),
+        torch.nn.Flatten(),
+    )
+    model = M.PolyView(encoder_name=backbone, projector_dims=(16, 8))
+    assert model.backbone is backbone
+    assert model.embed_dim == 8
+    model.train()
+    v1, v2 = _two_views()
+    output = model(_poly_view_batch([v1, v2, v1.flip(-1)]), stage="fit")
+    assert output["embedding"].shape == (3 * B, 8)
+    _assert_loss_and_backward(model, SimpleNamespace(loss=output["loss"]))
+
+
 def test_pmsn_forward_backward():
     model = M.PMSN(
         encoder_name=TINY_VIT,
